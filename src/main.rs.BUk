@@ -1,0 +1,302 @@
+use nix::ioctl_readwrite_buf;
+use std::env;
+use std::fs::{self, File, OpenOptions};
+use std::io::Read;
+use std::os::unix::io::AsRawFd;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
+
+ioctl_readwrite_buf!(hid_send_feature_report, b'H', 0x06, u8);
+ioctl_readwrite_buf!(hid_get_feature_report, b'H', 0x07, u8);
+
+/// 你設計的專屬分區配色完整 7 頁顯存 (7 pages * 56 bytes = 392 bytes)
+/// 包含：數字排黃(ff f7 00)、左區青(00 ff ff)、WASD紅(aa 03 1c)、右區藍(00 40 ff)、IJKL綠(00 ff 11)、底排紫紅(ff 00 ee)
+const CUSTOM_THEME: [[u8; 56]; 7] = [
+    // Page 0 (0c 00 80 01 00 00 00 72 ...)
+    [
+        0xff, 0xf7, 0x00, 0x00, 0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00, 0xff, 0x00, 0xff, 0xff,
+        0xee, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0xff, 0xff, 0xaa, 0x03, 0x1c,
+        0x00, 0x00, 0x00, 0xff, 0x00, 0xee, 0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0xaa, 0x03, 0x1c,
+        0xaa, 0x03, 0x1c, 0x00, 0xff, 0xee, 0x00, 0xff, 0x00, 0x00, 0x00,
+    ],
+    // Page 1 (0c 00 80 01 01 00 00 71 ...)
+    [
+        0xff, 0xf7, 0x00, 0xff, 0xff, 0xaa, 0x03, 0x1c, 0x00, 0xff, 0xee, 0x00, 0xff, 0x00, 0x00,
+        0x00, 0xff, 0xf7, 0x00, 0x00, 0xff, 0xff, 0x00, 0xff, 0xff, 0x00, 0xff, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0x00, 0xff, 0x00,
+        0xff, 0x00, 0xee, 0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0xff,
+    ],
+    // Page 2 (0c 00 80 01 02 00 00 70 ...)
+    [
+        0xff, 0xf7, 0x00, 0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0xee, 0x00, 0xff,
+        0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0x40, 0xff, 0x11, 0x00, 0x00, 0x40, 0xff, 0x00,
+        0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0xff, 0x11, 0x00, 0xff, 0x11, 0x00, 0x40, 0xff,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0x40,
+    ],
+    // Page 3 (0c 00 80 01 03 00 00 6f ...)
+    [
+        0x00, 0x40, 0xff, 0x11, 0x00, 0x00, 0x40, 0xff, 0xee, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff,
+        0xf7, 0x00, 0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0xee, 0x00, 0xff, 0x00,
+        0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0xee,
+        0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0xf7, 0x00, 0x00, 0x40, 0xff,
+    ],
+    // Page 4 (0c 00 80 01 04 00 00 6e ...)
+    [
+        0x00, 0x00, 0x00, 0x00, 0x40, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xf7, 0x00,
+        0x00, 0x40, 0xff, 0x00, 0x40, 0xff, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ],
+    // Page 5 (0c 00 80 01 05 00 00 6d ...)
+    [0u8; 56],
+    // Page 6 (0c 00 80 01 06 00 00 6c ...)
+    [0u8; 56],
+];
+
+fn find_m7w_vendor_hidraw() -> Option<String> {
+    let entries = fs::read_dir("/sys/class/hidraw").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let uevent_path = format!("/sys/class/hidraw/{}/device/uevent", name);
+        let desc_path = format!("/sys/class/hidraw/{}/device/report_descriptor", name);
+
+        if let Ok(uevent) = fs::read_to_string(&uevent_path) {
+            let upper = uevent.to_uppercase();
+            if upper.contains("00003151") && upper.contains("00004015") {
+                if let Ok(desc) = fs::read(&desc_path) {
+                    if desc.windows(3).any(|w| w == [0x06, 0xFF, 0xFF]) {
+                        return Some(format!("/dev/{}", name));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn send_cmd(file: &File, bytes: &[u8], checksum_idx: usize) -> Result<[u8; 65], nix::Error> {
+    let mut packet = [0u8; 65];
+    packet[0] = 0x00;
+    let len = bytes.len().min(63);
+    packet[1..1 + len].copy_from_slice(&bytes[..len]);
+
+    let sum: u32 = packet[1..1 + checksum_idx].iter().map(|&x| x as u32).sum();
+    packet[1 + checksum_idx] = (255 - (sum & 0xFF)) as u8;
+
+    unsafe {
+        hid_send_feature_report(file.as_raw_fd(), &mut packet)?;
+    }
+    thread::sleep(Duration::from_millis(3));
+
+    let mut ack = [0u8; 65];
+    ack[0] = 0x00;
+    let _ = unsafe { hid_get_feature_report(file.as_raw_fd(), &mut ack) };
+    Ok(ack)
+}
+
+/// 純 RAM 即時推流 7 頁自定義 RGB 顯存 (Command 0x0C，絕不寫 Flash、不重啟鍵盤)
+fn push_7pages_ram(file: &File, pages: &[[u8; 56]; 7]) -> Result<(), nix::Error> {
+    for page_idx in 0..7u8 {
+        let mut packet = [0u8; 65];
+        packet[0] = 0x00; // Report ID 0
+        packet[1] = 0x0c; // Command: 寫入自定義 RAM 顯存
+        packet[2] = 0x00;
+        packet[3] = 0x80;
+        packet[4] = 0x01;
+        packet[5] = page_idx; // 0..6
+        packet[6] = 0x00;
+        packet[7] = 0x00;
+
+        let sum: u32 = packet[1..8].iter().map(|&x| x as u32).sum();
+        packet[8] = (255 - (sum & 0xFF)) as u8;
+
+        packet[9..65].copy_from_slice(&pages[page_idx as usize]);
+
+        unsafe {
+            hid_send_feature_report(file.as_raw_fd(), &mut packet)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_light_mode(name: &str) -> (u8, u8) {
+    match name.to_lowercase().as_str() {
+        "光波" | "wave" => (0x04, 0x27),
+        "涟漪" | "漣漪" | "ripple" => (0x05, 0x07),
+        "繁星点点" | "繁星點點" | "stars" => (0x06, 0x07),
+        "川流不息" | "flow" => (0x07, 0x07),
+        "如影随形" | "如影隨形" | "shadow" => (0x08, 0x07),
+        "聚合" | "converge" => (0x09, 0x07),
+        "正弦波" | "sine" => (0x0a, 0x07),
+        "彩泉涌动" | "彩泉湧動" | "spring" => (0x0b, 0x07),
+        "踏雪无痕" | "踏雪無痕" | "snow" => (0x13, 0x07),
+        "百花争艳" | "百花爭豔" | "flowers" => (0x0c, 0x07),
+        "一石二鸟" | "一石二鳥" | "birds" => (0x0e, 0x07),
+        "峰回路转" | "峰迴路轉" | "zigzag" => (0x0f, 0x07),
+        "斜风细雨" | "斜風細雨" | "drizzle" => (0x10, 0x07),
+        "雨滴" | "raindrop" => (0x11, 0x07),
+        "流星" | "meteor" => (0x12, 0x07),
+        "常亮" | "steady" => (0x01, 0x07),
+        "呼吸" | "breath" => (0x02, 0x07),
+        "霓虹" | "neon" => (0x03, 0x08),
+        "自定义" | "自定義" | "custom" => (0x0d, 0x00),
+        hex => {
+            let id = u8::from_str_radix(hex.trim_start_matches("0x"), 16).unwrap_or(0x01);
+            let opt = match id {
+                0x04 => 0x27,
+                0x03 => 0x08,
+                0x0d => 0x00,
+                _ => 0x07,
+            };
+            (id, opt)
+        }
+    }
+}
+
+fn set_light(
+    file: &File,
+    mode: u8,
+    opt: u8,
+    speed: u8,
+    brightness: u8,
+    r: u8,
+    g: u8,
+    b: u8,
+) -> Result<(), nix::Error> {
+    let pkt = [
+        0x07,
+        mode,
+        speed.clamp(1, 5),
+        brightness.min(4),
+        opt,
+        r,
+        g,
+        b,
+    ];
+    send_cmd(file, &pkt, 8)?;
+    Ok(())
+}
+
+fn remap_key(file: &File, key_idx: u8, modifier: u8, hid_keycode: u8) -> Result<(), nix::Error> {
+    let pkt = [0x13, 0x00, key_idx, 0x00, modifier, hid_keycode, 0x00, 0x28];
+    send_cmd(file, &pkt, 63)?;
+    Ok(())
+}
+
+fn print_help() {
+    println!("MonsGeek M7W Linux 專屬調試與律動工具:");
+    println!("  m7w-controller music                             -> 載入你的專屬分區配色，並隨 PipeWire 音樂節奏律動");
+    println!("  m7w-controller theme                             -> 靜態載入你的專屬分區配色 (黃/青/紅/藍/綠/紫紅)");
+    println!("  m7w-controller color <R> <G> <B>                 -> 設定全鍵常亮純色 (0~255)");
+    println!("  m7w-controller mode <中文/英文模式名> [R] [G] [B] -> 切換 19 種官方內建燈效");
+    println!("  m7w-controller remap <鍵位索引> <修飾鍵> <HID鍵碼> -> 寫入硬體改鍵");
+}
+
+fn main() {
+    let path = match find_m7w_vendor_hidraw() {
+        Some(p) => p,
+        None => {
+            eprintln!("❌ 找不到 M7W Vendor 控制節點 (UsagePage 0xFFFF)");
+            return;
+        }
+    };
+
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .expect("❌ 無法開啟節點");
+    let _ = send_cmd(&file, &[0x8F], 7);
+
+    let args: Vec<String> = env::args().collect();
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("help");
+
+    match cmd {
+        "theme" => {
+            let _ = set_light(&file, 0x0d, 0x00, 5, 4, 0, 0, 0);
+            push_7pages_ram(&file, &CUSTOM_THEME).expect("載入主題失敗");
+            println!("🎨 已載入你的專屬分區主題配色！");
+        }
+        "color" if args.len() == 5 => {
+            let r: u8 = args[2].parse().unwrap_or(255);
+            let g: u8 = args[3].parse().unwrap_or(0);
+            let b: u8 = args[4].parse().unwrap_or(0);
+            set_light(&file, 0x01, 0x07, 5, 4, r, g, b).expect("設定失敗");
+            println!("🎨 已切換為常亮 RGB({}, {}, {})", r, g, b);
+        }
+        "mode" if args.len() >= 3 => {
+            let (mode_id, opt) = resolve_light_mode(&args[2]);
+            let r: u8 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(250);
+            let g: u8 = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(255);
+            let b: u8 = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(250);
+            set_light(&file, mode_id, opt, 3, 4, r, g, b).expect("切換模式失敗");
+            println!("✨ 已切換燈效「{}」(Mode: 0x{:02X})", args[2], mode_id);
+        }
+        "remap" if args.len() == 5 => {
+            let idx: u8 = args[2].parse().unwrap_or(3);
+            let mod_key: u8 = args[3].parse().unwrap_or(0);
+            let code: u8 = args[4].parse().unwrap_or(0x29);
+            remap_key(&file, idx, mod_key, code).expect("改鍵失敗");
+            println!(
+                "⌨️ 已將鍵位 {} 映射為 Modifier:{}, Keycode:0x{:02X}",
+                idx, mod_key, code
+            );
+        }
+        "music" => {
+            println!("🎵 正在切換至自定義 RAM 顯存模式，載入專屬配色並啟動 PipeWire 律動...");
+            // 僅啟動時發送唯一一次 07 0d 進入自定義模式，絕不重複寫 Flash
+            let _ = set_light(&file, 0x0d, 0x00, 5, 4, 0, 0, 0);
+
+            let mut child = Command::new("pw-record")
+                .args([
+                    "--raw",
+                    "--format=s16",
+                    "--rate=16000",
+                    "--channels=1",
+                    "--target=@DEFAULT_SINK@",
+                    "-",
+                ])
+                .stdout(Stdio::piped())
+                .spawn()
+                .expect("無法啟動 pw-record");
+
+            let mut stdout = child.stdout.take().expect("無法取得 stdout");
+            let mut buf = [0u8; 512];
+            let mut last_send = Instant::now();
+            let mut dynamic_pages = CUSTOM_THEME;
+            let mut smooth_level: f64 = 0.0;
+            println!("✅ 專屬分區音樂律動已啟動！邊聽歌邊打字零重啟、零卡頓（按 Ctrl+C 結束）...");
+            while stdout.read_exact(&mut buf).is_ok() {
+                if last_send.elapsed() < Duration::from_millis(33) {
+                    continue;
+                }
+                let mut sum_sq: f64 = 0.0;
+                for chunk in buf.chunks_exact(2) {
+                    let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f64 / 32768.0;
+                    sum_sq += s * s;
+                }
+                let rms = (sum_sq / 256.0).sqrt();
+                let raw_level = (rms * 5.5).min(1.0);
+                // 音訊包絡平滑濾波：快速響應重拍、柔和回落
+                if raw_level > smooth_level {
+                    smooth_level = raw_level;
+                } else {
+                    smooth_level = smooth_level * 0.75 + raw_level * 0.25;
+                }
+                // 基礎亮度 0.20 (安靜時保留暗夜微光輪廓) ~ 峰值 1.0 (節拍爆發全亮)
+                let gain = 0.20 + 0.80 * smooth_level;
+                for p in 0..7 {
+                    for i in 0..56 {
+                        let base_val = CUSTOM_THEME[p][i] as f64;
+                        dynamic_pages[p][i] = (base_val * gain).min(255.0).round() as u8;
+                    }
+                }
+                if push_7pages_ram(&file, &dynamic_pages).is_ok() {
+                    last_send = Instant::now();
+                }
+            }
+        }
+        _ => print_help(),
+    }
+}
