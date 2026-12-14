@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 ioctl_readwrite_buf!(hid_send_feature_report, b'H', 0x06, u8);
 ioctl_readwrite_buf!(hid_get_feature_report, b'H', 0x07, u8);
